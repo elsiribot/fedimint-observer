@@ -21,6 +21,7 @@ import type {
   TxDetail,
   UserTransaction,
 } from '../types/api';
+import type { ActivityByDay } from '../utils/activityLayers';
 import { auth } from './auth';
 
 const BASE_URL = import.meta.env.VITE_FMO_API_BASE_URL || 'https://observer.fedimint.org/api';
@@ -106,6 +107,13 @@ export const api = {
   // activity chart on the home page.
   getGlobalActivity: (days?: number) =>
     request<GlobalActivityPoint[]>(`/federations/activity${toQueryString({ days })}`),
+
+  // Fleet-wide per-day, per-type activity (fedimint grain), summed across all
+  // federations, excluding the 102.5-sat test txns. Same `day -> kind -> cell`
+  // shape as the per-federation stacked histogram, for the Network-page
+  // stacked-by-type chart.
+  getGlobalStackedActivity: () =>
+    request<ActivityByDay>('/federations/activity/stacked'),
 
   getFederationSummary: (id: string) => request<FederationSummary>(`/federations/${id}/summary`),
 

@@ -35,6 +35,7 @@ pub fn get_federations_routes() -> Router<AppState> {
         .route("/", put(add_observed_federation))
         .route("/totals", get(get_federation_totals))
         .route("/activity", get(get_global_activity))
+        .route("/activity/stacked", get(get_global_stacked_activity))
         // TODO: move to nostr module
         .route("/nostr/rating", put(publish_rating_event))
         .route("/:federation_id", get(get_federation_overview))
@@ -298,6 +299,17 @@ async fn get_global_activity(
     Ok(([(CACHE_CONTROL, HOT_CACHE_CONTROL)], Json(points)))
 }
 
+/// Fleet-wide per-day, per-type activity (fedimint grain), for the Network-page
+/// stacked-by-type chart. Same `day -> kind -> {num_transactions,
+/// amount_transferred}` shape as the per-federation stacked histogram's
+/// `fedimint` grain.
+async fn get_global_stacked_activity(
+    State(state): State<AppState>,
+) -> crate::error::Result<impl IntoResponse> {
+    let data = state.observer.global_stacked_activity().await?;
+    Ok(([(CACHE_CONTROL, HOT_CACHE_CONTROL)], Json(data)))
+}
+
 async fn publish_rating_event(
     State(state): State<AppState>,
     Json(event): Json<nostr_sdk::Event>,
@@ -511,6 +523,55 @@ impl FederationObserver {
             row.tx_count as u64,
             Amount::from_msats(row.volume_msat as u64),
         ))
+    }
+
+    /// Fleet-wide per-day, per-type activity (fedimint grain), summed across
+    /// every federation from `federation_tx_kind_daily` (a small matview that
+    /// already excludes the 102.5-sat test txns, see schema/core/v12.sql).
+    /// Shape mirrors the per-federation stacked histogram's `fedimint`
+    /// grain: `day -> kind -> {num_transactions, amount_transferred}`.
+    async fn global_stacked_activity(
+        &self,
+    ) -> anyhow::Result<
+        std::collections::BTreeMap<
+            NaiveDate,
+            std::collections::BTreeMap<String, FederationActivity>,
+        >,
+    > {
+        #[derive(Debug, FromRow)]
+        struct Row {
+            date: NaiveDate,
+            kind: String,
+            count: i64,
+            amount: i64,
+        }
+        let rows = query::<Row>(
+            &self.connection().await?,
+            // language=postgresql
+            "SELECT day AS date, kind AS kind,
+                    SUM(tx_count)::bigint    AS count,
+                    SUM(volume_msat)::bigint AS amount
+             FROM federation_tx_kind_daily
+             GROUP BY day, kind
+             ORDER BY day, kind",
+            &[],
+        )
+        .await?;
+
+        let mut out: std::collections::BTreeMap<
+            NaiveDate,
+            std::collections::BTreeMap<String, FederationActivity>,
+        > = std::collections::BTreeMap::new();
+        for r in rows {
+            out.entry(r.date).or_default().insert(
+                r.kind,
+                FederationActivity {
+                    num_transactions: r.count as u64,
+                    amount_transferred: Amount::from_msats(r.amount as u64),
+                },
+            );
+        }
+        Ok(out)
     }
 
     /// Fleet-wide daily activity over the last `days` days, summed across every

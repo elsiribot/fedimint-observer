@@ -3,7 +3,7 @@ import { Link } from 'react-router-dom';
 import { api } from '../services/api';
 import type { FederationSummary } from '../types/api';
 import { Totals } from '../components/Totals';
-import { GlobalActivityChart } from '../components/GlobalActivityChart';
+import { GlobalActivityStackedChart } from '../components/GlobalActivityStackedChart';
 import { asBitcoin, formatNumber } from '../utils/format';
 
 // Network-wide statistics page: headline totals, the fleet activity chart, and
@@ -64,7 +64,7 @@ export function GlobalStats() {
       </div>
 
       <div className="mb-8">
-        <GlobalActivityChart />
+        <GlobalActivityStackedChart />
       </div>
 
       {error && <div className="py-6 text-center text-sm text-red-500">Error: {error}</div>}
