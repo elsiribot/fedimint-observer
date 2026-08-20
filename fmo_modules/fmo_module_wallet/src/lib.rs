@@ -1,4 +1,5 @@
 use std::str::FromStr;
+use std::time::Duration;
 
 use anyhow::{bail, Context};
 use axum::extract::{Path, State};
@@ -10,7 +11,7 @@ use fedimint_core::config::FederationId;
 use fedimint_core::core::{Decoder, DynInput, DynModuleConsensusItem, DynOutput, ModuleKind};
 use fedimint_core::encoding::Encodable;
 use fedimint_core::module::CommonModuleInit;
-use fedimint_core::util::backoff_util::background_backoff;
+use fedimint_core::util::backoff_util::custom_backoff;
 use fedimint_core::util::retry;
 use fedimint_core::Amount;
 use fedimint_wallet_common::{
@@ -288,18 +289,37 @@ impl WalletObserver {
 
         let client = ctx.services.esplora()?;
 
+        // Enrich the peg-out with its on-chain inputs/outputs. Use `get_tx_info`
+        // (`GET /tx/{txid}`, JSON) rather than `get_tx_no_opt` (`GET
+        // /tx/{txid}/raw`): some esplora backends (notably a self-hosted
+        // mempool.space) do not serve the `/raw` route, and hard-depending on it
+        // via an *unbounded* retry wedged the entire wallet processor — the
+        // cursor could never advance past the offending session, freezing all
+        // later peg-outs fleet-wide. Now bounded + best-effort: after a few
+        // tries we log and skip the on-chain enrichment so the module cursor
+        // keeps advancing. The peg-out row itself is already recorded above, so
+        // it stays visible; only the input/output/address detail is deferred.
         let fetched_tx = retry(
             "fetching tx from esplora".to_string(),
-            background_backoff(),
+            custom_backoff(Duration::from_secs(1), Duration::from_secs(10), Some(5)),
             || async {
-                client.get_tx_no_opt(&esplora_txid).await.map_err(|e| {
-                    warn!("failed to fetch tx: {e:?}");
-                    anyhow::anyhow!("failed fetching tx from esplora")
-                })
+                client
+                    .get_tx_info(&esplora_txid)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("failed fetching tx from esplora: {e:?}"))?
+                    .map(|tx| tx.to_tx())
+                    .ok_or_else(|| anyhow::anyhow!("tx {esplora_txid} not found on esplora"))
             },
         )
-        .await
-        .expect("Reached usize::MAX retries");
+        .await;
+
+        let fetched_tx = match fetched_tx {
+            Ok(tx) => tx,
+            Err(e) => {
+                warn!("skipping on-chain enrichment for peg-out {peg_out_txid}: {e:?}");
+                return Ok(());
+            }
+        };
 
         for input in fetched_tx.input {
             let prev_out_txid = fedimint_core::TransactionId::from_str(
