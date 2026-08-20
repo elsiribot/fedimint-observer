@@ -1,3 +1,4 @@
+mod admin_sql;
 pub mod config;
 pub mod consensus;
 pub mod federations;
@@ -59,6 +60,7 @@ pub fn build_router(observer: FederationObserver, compat_routes: &[(String, Stri
     let mut router = Router::new()
         .route("/health", get(|| async { "Server is up and running!" }))
         .nest("/config", config::get_config_routes())
+        .nest("/admin", admin_sql::get_admin_routes())
         .nest("/federations", federations::get_federations_routes())
         // TODO: move into nostr service/module
         .route("/nostr/federations", get(get_nostr_federations))
