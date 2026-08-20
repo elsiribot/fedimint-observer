@@ -90,7 +90,17 @@ async fn run_query(
     // aborted transaction before the connection returns to the pool.
     let _ = tx.rollback().await;
 
-    let rows: Value = result?.get(0);
+    let row = result.map_err(|e| {
+        // `tokio_postgres::Error`'s Display is only the kind ("db error"); the
+        // useful Postgres text (syntax error, read-only rejection, …) lives in
+        // the DbError. Surface it so a caller can fix the query.
+        let detail = e
+            .as_db_error()
+            .map(|db| db.message().to_string())
+            .unwrap_or_else(|| e.to_string());
+        anyhow::anyhow!("SQL error: {detail}")
+    })?;
+    let rows: Value = row.get(0);
     let row_count = rows.as_array().map(|a| a.len()).unwrap_or(0);
     Ok(Json(json!({
         "rows": rows,
