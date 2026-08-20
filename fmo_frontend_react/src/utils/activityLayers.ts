@@ -129,3 +129,30 @@ export function buildStackedSeries(
 
   return { dates, isoDates, timestamps, series };
 }
+
+// Per-day total across all layers of a built StackedSeries (the height of the
+// stack on each day).
+export function dailyTotals(s: StackedSeries): number[] {
+  const n = s.dates.length;
+  const totals = new Array<number>(n).fill(0);
+  for (const layer of s.series) {
+    for (let i = 0; i < n; i++) totals[i] += layer.data[i] ?? 0;
+  }
+  return totals;
+}
+
+// Trailing (right-aligned) simple moving average over `window` data points.
+// Entry i is the mean of [i-window+1 .. i]; the first window-1 entries are null
+// (not enough history yet) so the line only starts once a full window exists.
+// Assumes one point per day (the daily rollups are dense for the fleet-wide
+// aggregate), so a 30-point window ≈ 30 days.
+export function trailingAverage(values: number[], window: number): (number | null)[] {
+  const out: (number | null)[] = new Array(values.length).fill(null);
+  let sum = 0;
+  for (let i = 0; i < values.length; i++) {
+    sum += values[i];
+    if (i >= window) sum -= values[i - window];
+    if (i >= window - 1) out[i] = sum / window;
+  }
+  return out;
+}

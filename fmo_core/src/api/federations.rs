@@ -527,7 +527,8 @@ impl FederationObserver {
 
     /// Fleet-wide per-day, per-type activity (fedimint grain), summed across
     /// every federation from `federation_tx_kind_daily` (a small matview that
-    /// already excludes the 102.5-sat test txns, see schema/core/v12.sql).
+    /// excludes the 102.5-sat test txns and all their contract legs, see
+    /// schema/core/v13.sql).
     /// Shape mirrors the per-federation stacked histogram's `fedimint`
     /// grain: `day -> kind -> {num_transactions, amount_transferred}`.
     async fn global_stacked_activity(

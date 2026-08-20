@@ -1,7 +1,7 @@
 import { lazy, Suspense, useEffect, useMemo, useState } from 'react';
 import { api } from '../services/api';
 import type { ActivityByDay } from '../utils/activityLayers';
-import { buildStackedSeries } from '../utils/activityLayers';
+import { buildStackedSeries, dailyTotals, trailingAverage } from '../utils/activityLayers';
 
 // Same chart component the federation-details page uses (stacked area, dataZoom
 // range slider, legend toggles per type).
@@ -62,6 +62,17 @@ export function GlobalActivityStackedChart() {
     [stacked]
   );
 
+  // 30-day trailing average of the daily total (stack height), drawn as an
+  // overlay line so the smoothed trend is legible through the noisy daily bars.
+  const overlay = useMemo(
+    () => ({
+      name: '30d avg',
+      color: '#f9fafb',
+      data: trailingAverage(dailyTotals(stacked), 30),
+    }),
+    [stacked]
+  );
+
   if (error) return null;
   if (!data) {
     return (
@@ -80,9 +91,9 @@ export function GlobalActivityStackedChart() {
             Network activity
           </h2>
           <p className="text-xs sm:text-sm text-gray-500 dark:text-gray-400">
-            Daily {metric === 'volume' ? 'volume' : 'transactions'} by type across all federations.
-            Drag the slider to change the range; click a type in the legend to toggle it. (102.5-sat
-            test txns excluded.)
+            Daily {metric === 'volume' ? 'volume' : 'transactions'} by type across all federations,
+            with a 30-day trailing average. Drag the slider to change the range; click a type in the
+            legend to toggle it. (102.5-sat test txns excluded.)
           </p>
         </div>
         <div className="flex items-center gap-3 shrink-0">
@@ -121,6 +132,7 @@ export function GlobalActivityStackedChart() {
           zoomStart={activeZoom.start}
           zoomEnd={activeZoom.end}
           onZoomChange={(start, end) => setZoom({ start, end })}
+          overlay={overlay}
         />
       </Suspense>
     </div>

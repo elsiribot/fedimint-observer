@@ -33,6 +33,10 @@ interface TransactionChartProps {
   zoomStart: number;
   zoomEnd: number;
   onZoomChange: (start: number, end: number) => void;
+  // Optional non-stacked line drawn on top of the stack (e.g. a trailing
+  // average of the daily total). Excluded from the stacked "Total" in the
+  // tooltip. `null` entries render as gaps (used to blank the ramp-up period).
+  overlay?: { name: string; color: string; data: (number | null)[] };
 }
 
 function formatValue(value: number, metric: 'volume' | 'count'): string {
@@ -52,6 +56,7 @@ export function TransactionChart({
   zoomStart,
   zoomEnd,
   onZoomChange,
+  overlay,
 }: TransactionChartProps) {
   const baseChartOption = useMemo(() => {
     return {
@@ -111,27 +116,49 @@ export function TransactionChart({
           let total = 0;
           params.forEach((param) => {
             const value = param.value ?? 0;
-            total += value;
+            // The overlay (e.g. trailing average) is not part of the stack, so
+            // it must not be added into the day's total.
+            if (param.seriesName !== overlay?.name) total += value;
             result += `${param.marker} ${param.seriesName}: ${formatValue(value, chartMetric)}<br/>`;
           });
           result += `<span style="opacity:0.7">Total: ${formatValue(total, chartMetric)}</span>`;
           return result;
         },
       },
-      series: series.map((s) => ({
-        name: s.name,
-        type: 'line',
-        stack: 'total',
-        data: s.data,
-        smooth: false,
-        symbol: 'none',
-        lineStyle: { color: s.color, width: 1 },
-        itemStyle: { color: s.color },
-        areaStyle: { color: s.color, opacity: 0.75 },
-        emphasis: { focus: 'series' },
-      })),
+      series: [
+        ...series.map((s) => ({
+          name: s.name,
+          type: 'line',
+          stack: 'total',
+          data: s.data,
+          smooth: false,
+          symbol: 'none',
+          lineStyle: { color: s.color, width: 1 },
+          itemStyle: { color: s.color },
+          areaStyle: { color: s.color, opacity: 0.75 },
+          emphasis: { focus: 'series' },
+        })),
+        // Trailing-average overlay: a plain line on top of the stack, no area,
+        // no stacking, so it reads as the smoothed trend of the daily total.
+        ...(overlay
+          ? [
+              {
+                name: overlay.name,
+                type: 'line',
+                data: overlay.data,
+                smooth: true,
+                symbol: 'none',
+                connectNulls: false,
+                z: 10,
+                lineStyle: { color: overlay.color, width: 2, type: 'dashed' },
+                itemStyle: { color: overlay.color },
+                emphasis: { focus: 'none' },
+              },
+            ]
+          : []),
+      ],
     };
-  }, [dates, series, chartMetric]);
+  }, [dates, series, chartMetric, overlay]);
 
   const chartOption = useMemo(
     () => ({

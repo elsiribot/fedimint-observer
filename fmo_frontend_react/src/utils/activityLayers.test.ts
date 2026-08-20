@@ -2,6 +2,8 @@ import { describe, it, expect } from 'vitest';
 import {
   kindToLayer,
   buildStackedSeries,
+  dailyTotals,
+  trailingAverage,
   ACTIVITY_LAYERS,
   type ActivityByDay,
 } from './activityLayers';
@@ -84,5 +86,36 @@ describe('buildStackedSeries', () => {
     const s = buildStackedSeries({}, 'count');
     expect(s.dates).toEqual([]);
     expect(s.series).toEqual([]);
+  });
+});
+
+describe('dailyTotals', () => {
+  it('sums all layers per day', () => {
+    const s = buildStackedSeries(
+      {
+        '2026-01-01': { ln_send: { num_transactions: 3, amount_transferred: 0 } },
+        '2026-01-02': {
+          ln_send: { num_transactions: 2, amount_transferred: 0 },
+          peg_in: { num_transactions: 5, amount_transferred: 0 },
+        },
+      },
+      'count'
+    );
+    expect(dailyTotals(s)).toEqual([3, 7]);
+  });
+});
+
+describe('trailingAverage', () => {
+  it('is null until a full window exists, then right-aligned mean', () => {
+    expect(trailingAverage([1, 2, 3, 4], 3)).toEqual([null, null, 2, 3]);
+  });
+
+  it('slides the window (drops the oldest point)', () => {
+    // window 2: [_, (10+20)/2, (20+30)/2, (30+40)/2]
+    expect(trailingAverage([10, 20, 30, 40], 2)).toEqual([null, 15, 25, 35]);
+  });
+
+  it('returns all nulls when there is less data than the window', () => {
+    expect(trailingAverage([1, 2], 5)).toEqual([null, null]);
   });
 });
