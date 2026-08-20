@@ -449,7 +449,7 @@ async fn get_series(
     let fed = federation_id.consensus_encode_to_vec();
     let sql = format!(
         "WITH s AS (
-             SELECT GREATEST(1, CEIL(COUNT(*)::numeric / $2))::bigint AS stride,
+             SELECT GREATEST(1, CEIL(COUNT(*)::numeric / $2::bigint))::bigint AS stride,
                     MAX(cycle_index) AS max_ci
              FROM {SCHEMA}.cycles WHERE federation_id=$1
          )
