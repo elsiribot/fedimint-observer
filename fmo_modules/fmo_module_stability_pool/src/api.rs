@@ -168,7 +168,7 @@ fn account_select() -> String {
          transfers_in_fiat, transfers_out_fiat, tx_count,
          EXTRACT(EPOCH FROM first_seen AT TIME ZONE 'UTC')::bigint AS first_seen,
          EXTRACT(EPOCH FROM last_seen  AT TIME ZONE 'UTC')::bigint AS last_seen,
-         first_session, last_session"
+         first_session::bigint AS first_session, last_session::bigint AS last_session"
     )
 }
 
@@ -437,23 +437,34 @@ async fn get_series(
         cumulative_fiat: Option<i64>,
     }
 
-    // A chart wants the whole (small) series; allow a larger cap than the
-    // row-listing endpoints.
-    let limit = params.limit.unwrap_or(5000).clamp(1, 20000);
+    // `limit` is the TARGET point count, not a row cap: a chart wants the whole
+    // timeline (cycle 0 → latest), but long-lived feds have tens of thousands of
+    // cycles (~1 per 10 min). So we downsample evenly in index space — keep
+    // every `stride`-th cycle, where `stride = ceil(total / limit)` — and always
+    // append the latest cycle so the chart reaches "now". A plain `LIMIT n` would
+    // truncate to the OLDEST n cycles (ASC order), which made high-cycle feds'
+    // charts look frozen months in the past.
+    let target = params.limit.unwrap_or(3000).clamp(1, 20000);
     let conn = state.pool.get().await?;
     let fed = federation_id.consensus_encode_to_vec();
     let sql = format!(
-        "SELECT c.cycle_index,
+        "WITH s AS (
+             SELECT GREATEST(1, CEIL(COUNT(*)::numeric / $2))::bigint AS stride,
+                    MAX(cycle_index) AS max_ci
+             FROM {SCHEMA}.cycles WHERE federation_id=$1
+         )
+         SELECT c.cycle_index,
                 EXTRACT(EPOCH FROM c.start_time AT TIME ZONE 'UTC')::bigint AS start_time,
                 c.start_price_fiat AS price_fiat,
                 pf.cumulative_msat, pf.cumulative_fiat
          FROM {SCHEMA}.cycles c
+         CROSS JOIN s
          LEFT JOIN {SCHEMA}.pool_flows pf USING (federation_id, cycle_index)
          WHERE c.federation_id=$1
-         ORDER BY c.cycle_index ASC
-         LIMIT $2"
+           AND (c.cycle_index % s.stride = 0 OR c.cycle_index = s.max_ci)
+         ORDER BY c.cycle_index ASC"
     );
-    let items = query::<SeriesRow>(&conn, &sql, &[&fed, &limit])
+    let items = query::<SeriesRow>(&conn, &sql, &[&fed, &target])
         .await?
         .into_iter()
         .map(|r| SpSeriesPoint {
