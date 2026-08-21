@@ -1,11 +1,12 @@
 //! Admin-only read-only SQL access.
 //!
 //! `POST /admin/query` runs a single caller-supplied SELECT and returns the
-//! rows as JSON. `GET  /admin/llms.txt` returns a plain-text guide + the live
-//! database schema, formatted for an LLM/agent to consume before querying.
+//! rows as JSON; it requires the admin bearer token (`FO_ADMIN_AUTH`). The
+//! public `GET /llms.txt` (mounted top-level in `build_router`) returns a
+//! plain-text guide + the live database schema for an LLM/agent to consume
+//! before querying — structure only, no data, so it needs no auth.
 //!
-//! Both require the admin bearer token (`FO_ADMIN_AUTH`). The query path is
-//! read-only by construction, enforced in depth:
+//! The query path is read-only by construction, enforced in depth:
 //!   1. the statement runs inside a `READ ONLY` transaction, so Postgres itself
 //!      rejects INSERT/UPDATE/DELETE/DDL, sequence writes, data-modifying CTEs,
 //!      and side-effecting functions;
@@ -18,7 +19,7 @@
 use axum::extract::State;
 use axum::http::header::CONTENT_TYPE;
 use axum::response::IntoResponse;
-use axum::routing::{get, post};
+use axum::routing::post;
 use axum::{Json, Router};
 use axum_auth::AuthBearer;
 use serde::Deserialize;
@@ -31,10 +32,11 @@ const MAX_ROW_LIMIT: i64 = 50_000;
 const STATEMENT_TIMEOUT_MS: i64 = 30_000;
 const LOCK_TIMEOUT_MS: i64 = 5_000;
 
+/// Authed admin routes, nested under `/admin`. `llms_txt` is intentionally NOT
+/// here — it is mounted unauthenticated at top-level `/llms.txt` (see
+/// `build_router`) per the llms.txt discovery convention.
 pub fn get_admin_routes() -> Router<AppState> {
-    Router::new()
-        .route("/query", post(run_query))
-        .route("/llms.txt", get(llms_txt))
+    Router::new().route("/query", post(run_query))
 }
 
 #[derive(Deserialize)]
@@ -111,12 +113,11 @@ async fn run_query(
     })))
 }
 
-async fn llms_txt(
-    AuthBearer(auth): AuthBearer,
-    State(state): State<AppState>,
-) -> crate::error::Result<impl IntoResponse> {
-    state.observer.check_auth(&auth)?;
-
+/// Public (unauthenticated) llms.txt, mounted at top-level `/llms.txt` per the
+/// discovery convention. Exposes only the usage guide + live schema structure —
+/// never any data — so it needs no auth; the `/admin/query` endpoint it
+/// documents stays bearer-gated.
+pub async fn llms_txt(State(state): State<AppState>) -> crate::error::Result<impl IntoResponse> {
     let schema = render_schema(&state).await?;
     let body = format!("{USAGE}\n\n{schema}");
     Ok(([(CONTENT_TYPE, "text/plain; charset=utf-8")], body))
@@ -125,8 +126,8 @@ async fn llms_txt(
 const USAGE: &str = r#"# Fedimint Observer — admin SQL API (llms.txt)
 
 This is a read-only SQL gateway over the Fedimint Observer PostgreSQL database.
-It is meant for an operator or agent to explore the data ad hoc. All endpoints
-require the admin bearer token.
+It is meant for an operator or agent to explore the data ad hoc. This document
+is public; the query endpoint below requires the admin bearer token.
 
 ## Endpoints
 
@@ -140,8 +141,8 @@ POST /admin/query
             "row_count": N, "row_limit": L, "truncated": bool}
   On a SQL error the response is HTTP 400 with the Postgres error text.
 
-GET /admin/llms.txt
-  This document: usage + the live schema below.
+GET /llms.txt
+  This document (public, no auth): usage + the live schema below.
 
 ## Read-only guarantees (why arbitrary SQL is safe here)
 
