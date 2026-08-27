@@ -26,6 +26,55 @@ use crate::query::query;
 /// module crate; the endpoint name is part of the wallet module's stable API.
 const BLOCK_COUNT_LOCAL_ENDPOINT: &str = "block_count_local";
 
+/// How far before a recompute boundary the live/incremental interval passes
+/// reach back, so the first poll after the boundary has the LAG/LEAD neighbours
+/// the despike rule needs (poll cadence is ~60s, so 15 min ≈ 15 polls of
+/// context). Any interval computed in this overlap that also exists in the
+/// finalized store is reconciled by the query-time merge, so the overlap is
+/// harmless.
+const INTERVAL_CONTEXT: chrono::Duration = chrono::Duration::minutes(15);
+
+/// One outage-timeline interval as produced by the SQL passes and stored in
+/// `guardian_intervals`. `kind` is `offline`/`lagging` for a specific guardian,
+/// or `inoperable` (with the sentinel `guardian_id = -1`, as it belongs to no
+/// single guardian) for the federation-wide sub-threshold windows.
+#[derive(FromRow, Clone)]
+struct IntervalRow {
+    guardian_id: i32,
+    kind: String,
+    start_time: chrono::NaiveDateTime,
+    end_time: chrono::NaiveDateTime,
+}
+
+/// Coalesces `[start, end)` intervals (epoch seconds): sorts by start and fuses
+/// any that touch or overlap (`start <= prev_end`, end-exclusive so adjacency
+/// merges). This is what stitches a finalized interval that reaches the
+/// recompute boundary to the live interval that continues past it into one run.
+fn merge_intervals(mut intervals: Vec<(i64, i64)>) -> Vec<(i64, i64)> {
+    intervals.sort_unstable_by_key(|(start, _)| *start);
+    let mut merged: Vec<(i64, i64)> = Vec::with_capacity(intervals.len());
+    for (start, end) in intervals {
+        match merged.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => merged.push((start, end)),
+        }
+    }
+    merged
+}
+
+/// Clips merged intervals to `[lo, hi)` and drops any that become empty, into
+/// the public `TimeInterval` shape.
+fn clip_intervals(intervals: Vec<(i64, i64)>, lo: i64, hi: i64) -> Vec<TimeInterval> {
+    intervals
+        .into_iter()
+        .filter_map(|(start, end)| {
+            let start = start.max(lo);
+            let end = end.min(hi);
+            (start < end).then_some(TimeInterval { start, end })
+        })
+        .collect()
+}
+
 impl FederationObserver {
     pub async fn monitor_health(
         &self,
@@ -553,22 +602,142 @@ impl FederationObserver {
         let window_start = window_end - window;
         let fed = federation_id.consensus_encode_to_vec();
 
+        let window_start_ts = window_start.and_utc().timestamp();
+        let window_end_ts = window_end.and_utc().timestamp();
+        let threshold_i64 = threshold as i64;
+
         let conn = self.connection().await?;
 
+        // Gather the interval rows (offline/lagging per guardian + federation
+        // inoperable). The default despiked path serves finalized intervals for
+        // elapsed time from `guardian_intervals` and recomputes only the live
+        // tail, so it no longer re-scans the full guardian_health slice on every
+        // request. `despike=false` is a rare debug opt-out that must reflect the
+        // raw samples, which the finalized store (always despiked) can't provide,
+        // so it computes the whole window live -- the original behaviour.
+        let rows = if despike {
+            // Intervals are finalized for time strictly before this watermark.
+            let finalized_through: Option<chrono::NaiveDateTime> = conn
+                .query_opt(
+                    "SELECT finalized_through FROM guardian_interval_progress WHERE federation_id = $1",
+                    &[&fed],
+                )
+                .await?
+                .map(|row| row.get(0));
+
+            let mut rows: Vec<IntervalRow> = Vec::new();
+            let live_lo = match finalized_through {
+                Some(finalized_through) => {
+                    // Finalized intervals overlapping [window_start, watermark).
+                    let stored = query::<IntervalRow>(
+                        &conn,
+                        "SELECT guardian_id, kind, start_time, end_time
+                         FROM guardian_intervals
+                         WHERE federation_id = $1 AND end_time > $2 AND start_time < $3",
+                        &[&fed, &window_start, &finalized_through],
+                    )
+                    .await?;
+                    rows.extend(stored);
+                    // Recompute the still-changing tail from just before the
+                    // watermark (despike context), never before window_start. The
+                    // overlap with the finalized store is reconciled by the merge.
+                    window_start.max(finalized_through - INTERVAL_CONTEXT)
+                }
+                // Not finalized yet (e.g. right after deploy, before the first
+                // refresh cycle): compute the whole window live.
+                None => window_start,
+            };
+            rows.extend(
+                self.compute_interval_rows(&conn, &fed, live_lo, window_end, threshold_i64, true)
+                    .await?,
+            );
+            rows
+        } else {
+            self.compute_interval_rows(&conn, &fed, window_start, window_end, threshold_i64, false)
+                .await?
+        };
+
+        // Fold stored + live rows into per-guardian offline/lagging lanes and the
+        // federation-wide inoperable band, merging any intervals that touch or
+        // overlap across the finalize boundary, then clip to the window.
+        let mut offline_by_guardian: BTreeMap<u16, Vec<(i64, i64)>> = BTreeMap::new();
+        let mut lagging_by_guardian: BTreeMap<u16, Vec<(i64, i64)>> = BTreeMap::new();
+        let mut inoperable: Vec<(i64, i64)> = Vec::new();
+        for row in rows {
+            let interval = (
+                row.start_time.and_utc().timestamp(),
+                row.end_time.and_utc().timestamp(),
+            );
+            match row.kind.as_str() {
+                "inoperable" => inoperable.push(interval),
+                "lagging" => lagging_by_guardian
+                    .entry(row.guardian_id as u16)
+                    .or_default()
+                    .push(interval),
+                // "offline"
+                _ => offline_by_guardian
+                    .entry(row.guardian_id as u16)
+                    .or_default()
+                    .push(interval),
+            }
+        }
+
+        // One lane per configured guardian, in peer-id order, even if it has no
+        // samples/outages (so the timeline always shows every guardian).
+        let guardians = names
+            .into_iter()
+            .map(|(guardian_id, name)| GuardianLane {
+                guardian_id,
+                name,
+                offline_intervals: clip_intervals(
+                    merge_intervals(offline_by_guardian.remove(&guardian_id).unwrap_or_default()),
+                    window_start_ts,
+                    window_end_ts,
+                ),
+                lagging_intervals: clip_intervals(
+                    merge_intervals(lagging_by_guardian.remove(&guardian_id).unwrap_or_default()),
+                    window_start_ts,
+                    window_end_ts,
+                ),
+            })
+            .collect();
+
+        let inoperable_intervals =
+            clip_intervals(merge_intervals(inoperable), window_start_ts, window_end_ts);
+
+        Ok(GuardianTimeline {
+            window_start: window_start_ts,
+            window_end: window_end_ts,
+            num_guardians,
+            threshold,
+            guardians,
+            inoperable_intervals,
+        })
+    }
+
+    /// Runs the two gap-and-islands passes over `[lo, hi]` -- the per-guardian
+    /// offline/lagging runs and the federation-wide inoperable windows -- and
+    /// returns them as one interval list. Inoperable rows carry the sentinel
+    /// `guardian_id = -1` and `kind = "inoperable"`. Shared by the live
+    /// query path in [`Self::get_guardian_timeline`] and the finalize-once
+    /// precompute in [`Self::refresh_guardian_intervals`] so the two can never
+    /// drift. `threshold` and `despike` are the same knobs the timeline
+    /// exposes.
+    async fn compute_interval_rows(
+        &self,
+        conn: &impl deadpool_postgres::GenericClient,
+        fed: &[u8],
+        lo: chrono::NaiveDateTime,
+        hi: chrono::NaiveDateTime,
+        threshold: i64,
+        despike: bool,
+    ) -> anyhow::Result<Vec<IntervalRow>> {
         // --- per-guardian offline + lagging intervals (gap-and-islands) ---
         // One combined query classifies each poll into a per-guardian state
         // (offline / lagging / online) and emits maximal runs of the two
         // abnormal states, tagged by `kind`.
-        #[derive(FromRow)]
-        struct StateIntervalRow {
-            guardian_id: i32,
-            kind: String,
-            start_time: chrono::NaiveDateTime,
-            end_time: chrono::NaiveDateTime,
-        }
-
-        let state_rows = query::<StateIntervalRow>(
-            &conn,
+        let mut rows = query::<IntervalRow>(
+            conn,
             // language=postgresql
             "WITH base AS (
                  SELECT guardian_id, time,
@@ -630,7 +799,7 @@ impl FederationObserver {
              ),
              -- A segment spans [prev_time, time) whenever the previous sample
              -- was in the abnormal state; a trailing segment extends a still-
-             -- abnormal last sample to window_end.
+             -- abnormal last sample to hi.
              segments AS (
                  SELECT guardian_id, kind, prev_time AS seg_start, time AS seg_end
                  FROM flagged
@@ -661,50 +830,15 @@ impl FederationObserver {
              FROM grouped
              GROUP BY guardian_id, kind, grp
              ORDER BY guardian_id, kind, start_time",
-            &[&fed, &window_start, &window_end, &despike],
+            &[&fed, &lo, &hi, &despike],
         )
         .await?;
 
-        // Split intervals by guardian id and kind.
-        let mut offline_by_guardian: BTreeMap<u16, Vec<TimeInterval>> = BTreeMap::new();
-        let mut lagging_by_guardian: BTreeMap<u16, Vec<TimeInterval>> = BTreeMap::new();
-        for row in state_rows {
-            let interval = TimeInterval {
-                start: row.start_time.and_utc().timestamp(),
-                end: row.end_time.and_utc().timestamp(),
-            };
-            let bucket = if row.kind == "lagging" {
-                &mut lagging_by_guardian
-            } else {
-                &mut offline_by_guardian
-            };
-            bucket
-                .entry(row.guardian_id as u16)
-                .or_default()
-                .push(interval);
-        }
-
-        // One lane per configured guardian, in peer-id order, even if it has no
-        // samples/outages (so the timeline always shows every guardian).
-        let guardians = names
-            .into_iter()
-            .map(|(guardian_id, name)| GuardianLane {
-                guardian_id,
-                name,
-                offline_intervals: offline_by_guardian.remove(&guardian_id).unwrap_or_default(),
-                lagging_intervals: lagging_by_guardian.remove(&guardian_id).unwrap_or_default(),
-            })
-            .collect();
-
         // --- federation-wide inoperable intervals (gap-and-islands) ---
-        #[derive(FromRow)]
-        struct InoperableIntervalRow {
-            start_time: chrono::NaiveDateTime,
-            end_time: chrono::NaiveDateTime,
-        }
-
-        let inoperable_rows = query::<InoperableIntervalRow>(
-            &conn,
+        // Emitted with the sentinel guardian_id -1 and kind 'inoperable' so they
+        // share the IntervalRow shape.
+        let inoperable = query::<IntervalRow>(
+            conn,
             // language=postgresql
             // Count *participating* guardians per poll — online AND caught up to
             // the consensus tip — so a deeply lagging guardian counts against
@@ -775,36 +909,120 @@ impl FederationObserver {
                      FROM segments
                  ) s
              )
-             SELECT MIN(seg_start) AS start_time, MAX(seg_end) AS end_time
+             SELECT -1 AS guardian_id, 'inoperable'::text AS kind,
+                    MIN(seg_start) AS start_time, MAX(seg_end) AS end_time
              FROM grouped
              GROUP BY grp
              ORDER BY start_time",
-            &[
-                &fed,
-                &window_start,
-                &window_end,
-                &(threshold as i64),
-                &despike,
-            ],
+            &[&fed, &lo, &hi, &threshold, &despike],
         )
         .await?;
 
-        let inoperable_intervals = inoperable_rows
-            .into_iter()
-            .map(|row| TimeInterval {
-                start: row.start_time.and_utc().timestamp(),
-                end: row.end_time.and_utc().timestamp(),
-            })
-            .collect();
+        rows.extend(inoperable);
+        Ok(rows)
+    }
 
-        Ok(GuardianTimeline {
-            window_start: window_start.and_utc().timestamp(),
-            window_end: window_end.and_utc().timestamp(),
-            num_guardians,
-            threshold,
-            guardians,
-            inoperable_intervals,
-        })
+    /// Finalizes guardian outage-timeline intervals for fully-elapsed days so
+    /// [`Self::get_guardian_timeline`] serves them from `guardian_intervals`
+    /// instead of re-deriving them from the full (multi-GB) `guardian_health`
+    /// slice on every request. Per federation it advances the
+    /// `guardian_interval_progress` watermark to the start of the current UTC
+    /// day, computing the newly-closed range and upserting the intervals; the
+    /// still-open tail `[watermark, now]` is recomputed live at query time.
+    ///
+    /// Runs each refresh cycle (see `refresh_views_inner`). The first pass for
+    /// a federation backfills its whole history once (the one expensive
+    /// scan); afterwards each pass processes only the newly-elapsed day(s)
+    /// and is cheap, so it no-ops for the rest of the UTC day. Intervals
+    /// over elapsed time are a deterministic function of finalized polls,
+    /// so this is exact -- no precision loss. A boundary-crossing outage
+    /// may be stored as two overlapping rows across day runs; the
+    /// query-time merge coalesces them, so the served result is unaffected.
+    pub async fn refresh_guardian_intervals(&self) -> anyhow::Result<()> {
+        // Finalize only fully-elapsed time; today is still accumulating polls.
+        let hi = chrono::Utc::now()
+            .naive_utc()
+            .date()
+            .and_hms_opt(0, 0, 0)
+            .expect("midnight is always valid");
+
+        for federation in self.list_federations().await? {
+            let fed = federation.federation_id.consensus_encode_to_vec();
+            let num_guardians = federation.config.global.api_endpoints.len();
+            let threshold = NumPeers::from(num_guardians).threshold() as i64;
+
+            let mut conn = self.connection().await?;
+
+            let stored: Option<chrono::NaiveDateTime> = conn
+                .query_opt(
+                    "SELECT finalized_through FROM guardian_interval_progress WHERE federation_id = $1",
+                    &[&fed],
+                )
+                .await?
+                .map(|row| row.get(0));
+
+            // Where to resume: from the watermark on later runs, or from the
+            // federation's earliest poll on the first (one-time backfill).
+            // Nothing to do once the watermark already covers the last full day.
+            let lo = match stored {
+                Some(finalized_through) if finalized_through >= hi => continue,
+                Some(finalized_through) => finalized_through,
+                None => {
+                    let min_time: Option<chrono::NaiveDateTime> = conn
+                        .query_one(
+                            "SELECT MIN(time) FROM guardian_health WHERE federation_id = $1",
+                            &[&fed],
+                        )
+                        .await?
+                        .get(0);
+                    match min_time {
+                        Some(min_time) => min_time,
+                        None => continue, // no health samples yet
+                    }
+                }
+            };
+            if lo >= hi {
+                continue;
+            }
+
+            // Recompute [lo - context, hi] (context so the first finalized poll
+            // has the despike neighbours it needs) and upsert. Intervals ending
+            // at/before `lo` were finalized by a previous run, so skip them and
+            // only touch the newly-closed tail.
+            let rows = self
+                .compute_interval_rows(&conn, &fed, lo - INTERVAL_CONTEXT, hi, threshold, true)
+                .await?;
+
+            let tx = conn.transaction().await?;
+            for row in &rows {
+                if row.end_time <= lo {
+                    continue;
+                }
+                // On a boundary-open interval re-derived with more data on a
+                // later run, keep the later (larger) end via GREATEST so the
+                // finalized end only ever advances toward the true recovery.
+                tx.execute(
+                    "INSERT INTO guardian_intervals
+                         (federation_id, guardian_id, kind, start_time, end_time)
+                     VALUES ($1, $2, $3, $4, $5)
+                     ON CONFLICT (federation_id, guardian_id, kind, start_time)
+                     DO UPDATE SET end_time = GREATEST(guardian_intervals.end_time, EXCLUDED.end_time)",
+                    &[&fed, &row.guardian_id, &row.kind, &row.start_time, &row.end_time],
+                )
+                .await?;
+            }
+            tx.execute(
+                "INSERT INTO guardian_interval_progress (federation_id, finalized_through)
+                 VALUES ($1, $2)
+                 ON CONFLICT (federation_id)
+                 DO UPDATE SET finalized_through = EXCLUDED.finalized_through",
+                &[&fed, &hi],
+            )
+            .await?;
+            tx.commit().await?;
+        }
+
+        Ok(())
     }
 
     /// Threshold-aware federation uptime over the last `window`: the fraction
@@ -1050,4 +1268,53 @@ struct GuardianHealthRow {
     session_count: Option<i32>,
     uptime: f32,
     latency_ms: f32,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{clip_intervals, merge_intervals};
+
+    #[test]
+    fn merge_coalesces_overlapping_and_adjacent() {
+        // Overlap, then a touching interval (end == next start, end-exclusive so
+        // still adjacent), then a disjoint one.
+        let merged = merge_intervals(vec![(0, 10), (5, 15), (15, 20), (30, 40)]);
+        assert_eq!(merged, vec![(0, 20), (30, 40)]);
+    }
+
+    #[test]
+    fn merge_is_order_independent_and_takes_max_end() {
+        // Unsorted input, and a fully-contained interval must not shorten the end.
+        let merged = merge_intervals(vec![(30, 40), (0, 100), (10, 20)]);
+        assert_eq!(merged, vec![(0, 100)]);
+    }
+
+    #[test]
+    fn merge_stitches_finalize_boundary() {
+        // The core precompute invariant: a finalized interval ending exactly at
+        // the watermark and the live interval continuing from it must fuse into
+        // one run (an outage that spanned the day boundary), and the earliest
+        // start / latest end survive even when the stored row carried the true
+        // (earlier) start the live pass could not see.
+        let watermark = 1000;
+        let stored = (900, watermark); // finalized, reaches the boundary
+        let live = (watermark - 60, 1120); // live tail, overlaps back past it
+        assert_eq!(merge_intervals(vec![stored, live]), vec![(900, 1120)]);
+    }
+
+    #[test]
+    fn clip_trims_to_window_and_drops_empty() {
+        let clipped = clip_intervals(vec![(0, 50), (60, 70), (200, 300)], 40, 250);
+        // First trimmed to [40,50); middle kept; last trimmed to [200,250).
+        let got: Vec<(i64, i64)> = clipped.into_iter().map(|i| (i.start, i.end)).collect();
+        assert_eq!(got, vec![(40, 50), (60, 70), (200, 250)]);
+    }
+
+    #[test]
+    fn clip_drops_intervals_fully_outside() {
+        // Entirely before / after the window, and one that collapses to empty at
+        // the edge, are all dropped.
+        let clipped = clip_intervals(vec![(0, 30), (100, 100), (400, 500)], 40, 250);
+        assert!(clipped.is_empty());
+    }
 }

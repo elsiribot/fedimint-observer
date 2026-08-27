@@ -170,6 +170,15 @@ impl FederationObserver {
         // (see db::session_times), not a matview.
         self.refresh_session_times().await?;
 
+        // Finalize guardian outage-timeline intervals for elapsed days so the
+        // /health/timeline endpoint serves them from `guardian_intervals`
+        // instead of re-deriving them from the full `guardian_health` slice on
+        // every request. Best-effort: a failure here must not abort the rest of
+        // the refresh cycle (the timeline handler falls back to live compute).
+        if let Err(e) = self.refresh_guardian_intervals().await {
+            warn!("Error while finalizing guardian intervals: {e:?}");
+        }
+
         // Repair gold rows the processor folded before their timestamp /
         // inferred amount existed (see gold::heal_gold).
         crate::gold::heal_gold(&conn).await?;
