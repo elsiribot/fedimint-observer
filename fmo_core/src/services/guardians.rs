@@ -352,35 +352,7 @@ impl FederationObserver {
         let health_rows = query::<GuardianHealthRow>(
             &self.connection().await?,
             // language=postgresql
-            "WITH last2 AS (
-                 SELECT guardian_id,
-                        block_height,
-                        (status -> 'federation' ->> 'session_count')::integer AS sc,
-                        ROW_NUMBER() OVER (PARTITION BY guardian_id ORDER BY time DESC) AS rn
-                 FROM guardian_health
-                 WHERE federation_id = $1
-             ),
-             -- Debounce a single most-recent missed poll: report the newest
-             -- non-null value among each guardian's two most recent samples.
-             -- Both null => the guardian is (still) offline (session_count stays
-             -- NULL). This keeps a lone transient timeout from flipping a
-             -- guardian to offline in the panel / fleet health.
-             latest AS (
-                 SELECT guardian_id,
-                        (array_remove(array_agg(block_height ORDER BY rn), NULL))[1] AS block_height,
-                        (array_remove(array_agg(sc ORDER BY rn), NULL))[1] AS session_count
-                 FROM last2
-                 WHERE rn <= 2
-                 GROUP BY guardian_id
-             )
-             SELECT
-                latest.guardian_id,
-                latest.block_height,
-                latest.session_count,
-                last30d.uptime,
-                last30d.latency_ms
-             FROM latest
-             INNER JOIN (
+            "WITH last30d AS (
                  SELECT
                      guardian_id,
                      (COUNT(status)::decimal / COUNT(*)::decimal * 100)::real as uptime,
@@ -389,7 +361,32 @@ impl FederationObserver {
                  WHERE federation_id = $1
                    AND time > NOW() - INTERVAL '30 days'
                  GROUP BY guardian_id
-             ) last30d ON latest.guardian_id = last30d.guardian_id",
+             )
+             -- Debounce a single most-recent missed poll: report the newest
+             -- non-null value among each guardian's two most recent samples.
+             -- Both null => the guardian is (still) offline (session_count stays
+             -- NULL). This keeps a lone transient timeout from flipping a
+             -- guardian to offline in the panel / fleet health. The LATERAL
+             -- LIMIT 2 walks the (federation_id, guardian_id, time) primary key
+             -- backwards, so it reads two rows per guardian instead of the
+             -- federation's whole append-only history.
+             SELECT
+                last30d.guardian_id,
+                (array_remove(array_agg(last2.block_height ORDER BY last2.time DESC), NULL))[1] AS block_height,
+                (array_remove(array_agg(last2.sc ORDER BY last2.time DESC), NULL))[1] AS session_count,
+                last30d.uptime,
+                last30d.latency_ms
+             FROM last30d
+             CROSS JOIN LATERAL (
+                 SELECT time,
+                        block_height,
+                        (status -> 'federation' ->> 'session_count')::integer AS sc
+                 FROM guardian_health
+                 WHERE federation_id = $1 AND guardian_id = last30d.guardian_id
+                 ORDER BY time DESC
+                 LIMIT 2
+             ) last2
+             GROUP BY last30d.guardian_id, last30d.uptime, last30d.latency_ms",
             &[&federation_id.consensus_encode_to_vec()],
         )
         .await?;
@@ -436,7 +433,7 @@ impl FederationObserver {
     /// refresh cycle (see `refresh_views_inner`). Before the first refresh
     /// cycle completes, computes and caches it on demand so a freshly started
     /// process still serves health immediately. This is read on every home-page
-    /// and `/summary` load, so it must not hit the (full-scan) query each time.
+    /// and `/summary` load, so it must not hit the database each time.
     pub async fn get_guardian_health_summary(
         &self,
     ) -> anyhow::Result<BTreeMap<FederationId, FederationHealth>> {
@@ -449,10 +446,9 @@ impl FederationObserver {
         Ok(health)
     }
 
-    /// Computes the fleet-wide guardian health from scratch. Expensive: scans
-    /// the append-only `guardian_health` table in full to find each guardian's
-    /// latest sample. Called on the matview refresh cycle
-    /// (`refresh_views_inner`) and, as a fallback, by
+    /// Computes the fleet-wide guardian health from scratch by reading each
+    /// guardian's two latest `guardian_health` samples. Called on the matview
+    /// refresh cycle (`refresh_views_inner`) and, as a fallback, by
     /// [`Self::get_guardian_health_summary`] before the cache is warm.
     pub async fn compute_guardian_health_summary(
         &self,
@@ -473,18 +469,42 @@ impl FederationObserver {
             // federation tip (trails it by <=1). A deeply lagging guardian is
             // thus treated as degraded, matching the timeline's participating
             // rule, while a lone missed poll still doesn't flip it.
-            "WITH last2 AS (
-                 SELECT federation_id, guardian_id,
-                        (status -> 'federation' ->> 'session_count')::bigint AS sc,
-                        ROW_NUMBER() OVER (PARTITION BY federation_id, guardian_id ORDER BY time DESC) AS rn
-                 FROM guardian_health
+            //
+            // Both steps walk the (federation_id, guardian_id, time) primary
+            // key instead of scanning the table: `pairs` is a recursive skip
+            // scan that hops from one distinct (federation, guardian) to the
+            // next, and the LATERAL LIMIT 2 reads each guardian's two newest
+            // samples backwards from the end of its key range.
+            "WITH RECURSIVE pairs AS (
+                 (SELECT federation_id, guardian_id
+                  FROM guardian_health
+                  ORDER BY federation_id, guardian_id
+                  LIMIT 1)
+                 UNION ALL
+                 SELECT next.federation_id, next.guardian_id
+                 FROM pairs
+                 CROSS JOIN LATERAL (
+                     SELECT federation_id, guardian_id
+                     FROM guardian_health
+                     WHERE (federation_id, guardian_id) > (pairs.federation_id, pairs.guardian_id)
+                     ORDER BY federation_id, guardian_id
+                     LIMIT 1
+                 ) next
              ),
              latest AS (
-                 SELECT federation_id, guardian_id,
-                        (array_remove(array_agg(sc ORDER BY rn), NULL))[1] AS sc
-                 FROM last2
-                 WHERE rn <= 2
-                 GROUP BY federation_id, guardian_id
+                 SELECT pairs.federation_id, pairs.guardian_id,
+                        (array_remove(array_agg(last2.sc ORDER BY last2.time DESC), NULL))[1] AS sc
+                 FROM pairs
+                 CROSS JOIN LATERAL (
+                     SELECT time,
+                            (status -> 'federation' ->> 'session_count')::bigint AS sc
+                     FROM guardian_health
+                     WHERE federation_id = pairs.federation_id
+                       AND guardian_id = pairs.guardian_id
+                     ORDER BY time DESC
+                     LIMIT 2
+                 ) last2
+                 GROUP BY pairs.federation_id, pairs.guardian_id
              ),
              tip AS (
                  SELECT federation_id, MAX(sc) AS tip_sc FROM latest GROUP BY federation_id
