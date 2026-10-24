@@ -172,6 +172,14 @@ impl FederationObserver {
                 let pool = observer.pool.clone();
                 async move { crate::api::consensus::ensure_infer_indexes(&pool).await }
             });
+        // Covering indexes for the guardian health endpoints; also background,
+        // since the builds scan the whole multi-GB guardian_health table.
+        observer
+            .task_group
+            .spawn_cancellable("build guardian health indexes", {
+                let pool = observer.pool.clone();
+                async move { crate::services::guardians::ensure_guardian_health_indexes(&pool).await }
+            });
 
         // One-time anon-set backfill: on the first boot after the v9 schema,
         // `note_circulation` is empty, so reconstruct the full historical curve

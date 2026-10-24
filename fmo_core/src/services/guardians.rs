@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context};
+use deadpool_postgres::Pool;
 use fedimint_api_client::api::{DynGlobalApi, FederationApiExt, StatusResponse};
 use fedimint_core::config::{ClientConfig, FederationId};
 use fedimint_core::encoding::{Decodable, Encodable};
@@ -18,6 +19,7 @@ use fmo_api_types::{
 use futures::future::join_all;
 use postgres_from_row::FromRow;
 
+use crate::api::consensus::build_indexes_concurrently;
 use crate::observer::FederationObserver;
 use crate::query::query;
 
@@ -44,6 +46,75 @@ struct IntervalRow {
     kind: String,
     start_time: chrono::NaiveDateTime,
     end_time: chrono::NaiveDateTime,
+}
+
+/// Builds the covering indexes the per-federation health queries are answered
+/// from, then drops the plain `(federation_id, time)` index from v0 that the
+/// covering one supersedes (same key, so every query that used it can use the
+/// replacement). Runs once, in the background at startup: on a multi-GB table
+/// the `CONCURRENTLY` builds take minutes but never block the health pollers'
+/// inserts.
+///
+/// `INCLUDE` can't hold an expression like `status IS NOT NULL`, so answered
+/// polls get their own partial index rather than an extra column; queries that
+/// need "all polls" and "answered polls" read one index each.
+pub(crate) async fn ensure_guardian_health_indexes(pool: &Pool) {
+    const INDEXES: &[(&str, &str)] = &[
+        (
+            "guardian_health_federation_time_cover",
+            "CREATE INDEX CONCURRENTLY IF NOT EXISTS guardian_health_federation_time_cover \
+             ON guardian_health (federation_id, time) INCLUDE (guardian_id, latency_ms)",
+        ),
+        (
+            "guardian_health_online",
+            "CREATE INDEX CONCURRENTLY IF NOT EXISTS guardian_health_online \
+             ON guardian_health (federation_id, time) INCLUDE (guardian_id, latency_ms) \
+             WHERE status IS NOT NULL",
+        ),
+    ];
+
+    build_indexes_concurrently(pool, INDEXES).await;
+
+    let conn = match pool.get().await {
+        Ok(conn) => conn,
+        Err(e) => {
+            tracing::warn!("Could not get a connection to drop superseded index: {e:?}");
+            return;
+        }
+    };
+
+    // A failed or interrupted build leaves no valid replacement; keep the old
+    // index until there is one.
+    let replacement_valid: bool = match conn
+        .query_one(
+            "SELECT EXISTS (
+                 SELECT 1 FROM pg_class c
+                 JOIN pg_index i ON i.indexrelid = c.oid
+                 WHERE c.relname = 'guardian_health_federation_time_cover' AND i.indisvalid
+             )",
+            &[],
+        )
+        .await
+    {
+        Ok(row) => row.get(0),
+        Err(e) => {
+            tracing::warn!("Could not check guardian_health_federation_time_cover: {e:?}");
+            return;
+        }
+    };
+    if !replacement_valid {
+        return;
+    }
+
+    if let Err(e) = conn
+        .execute(
+            "DROP INDEX CONCURRENTLY IF EXISTS guardian_health_federation_time",
+            &[],
+        )
+        .await
+    {
+        tracing::warn!("Could not drop superseded index guardian_health_federation_time: {e:?}");
+    }
 }
 
 /// Coalesces `[start, end)` intervals (epoch seconds): sorts by start and fuses
@@ -352,15 +423,34 @@ impl FederationObserver {
         let health_rows = query::<GuardianHealthRow>(
             &self.connection().await?,
             // language=postgresql
-            "WITH last30d AS (
-                 SELECT
-                     guardian_id,
-                     (COUNT(status)::decimal / COUNT(*)::decimal * 100)::real as uptime,
-                     AVG(latency_ms)::real as latency_ms
+            // The 30-day uptime is split into two counts so each is an
+            // index-only scan instead of a ~300k-row heap read: all polls (and
+            // their latency) from `guardian_health_federation_time_cover`,
+            // answered polls from the partial `guardian_health_online` index
+            // (see `ensure_guardian_health_indexes`).
+            "WITH polls AS (
+                 SELECT guardian_id,
+                        COUNT(*) AS total,
+                        AVG(latency_ms)::real AS latency_ms
                  FROM guardian_health
                  WHERE federation_id = $1
                    AND time > NOW() - INTERVAL '30 days'
                  GROUP BY guardian_id
+             ),
+             online AS (
+                 SELECT guardian_id, COUNT(*) AS online
+                 FROM guardian_health
+                 WHERE federation_id = $1
+                   AND time > NOW() - INTERVAL '30 days'
+                   AND status IS NOT NULL
+                 GROUP BY guardian_id
+             ),
+             last30d AS (
+                 SELECT polls.guardian_id,
+                        (COALESCE(online.online, 0)::decimal / polls.total::decimal * 100)::real AS uptime,
+                        polls.latency_ms
+                 FROM polls
+                 LEFT JOIN online ON online.guardian_id = polls.guardian_id
              )
              -- Debounce a single most-recent missed poll: report the newest
              -- non-null value among each guardian's two most recent samples.

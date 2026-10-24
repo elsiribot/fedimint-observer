@@ -381,7 +381,7 @@ pub async fn ensure_infer_indexes(pool: &Pool) {
 /// constants (not user input), so interpolating them via `format!` is safe;
 /// the `DROP` is still identifier-quoted by Postgres's `format('DROP INDEX
 /// %I', ...)`.
-async fn build_indexes_concurrently(pool: &Pool, indexes: &[(&str, &str)]) {
+pub(crate) async fn build_indexes_concurrently(pool: &Pool, indexes: &[(&str, &str)]) {
     for (name, sql) in indexes {
         let conn = match pool.get().await {
             Ok(conn) => conn,
