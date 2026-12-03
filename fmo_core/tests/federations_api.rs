@@ -226,9 +226,13 @@ async fn stacked_histogram_classifies_fedimint_txs_by_kind() {
     .await
     .unwrap();
 
-    conn.batch_execute("REFRESH MATERIALIZED VIEW federation_tx_kind_daily")
-        .await
-        .unwrap();
+    // The daily view is folded from the hourly one, so that goes first.
+    conn.batch_execute(
+        "REFRESH MATERIALIZED VIEW federation_tx_kind_hourly;
+         REFRESH MATERIALIZED VIEW federation_tx_kind_daily",
+    )
+    .await
+    .unwrap();
     drop(conn);
 
     let registry = ModuleRegistry::new(vec![]);
@@ -1369,4 +1373,259 @@ async fn effective_api_urls_apply_tracked_overrides() {
     // The unknown peer is not introduced.
     assert!(!effective.contains_key(&PeerId::from(99)));
     assert_eq!(effective.len(), 3);
+}
+
+/// `aggregate_activity` sums the hourly rollups over the requested federations
+/// and re-buckets them in the requested time zone, at both grains, without the
+/// 102.5-sat probe payments.
+#[tokio::test]
+async fn aggregate_activity_buckets_filters_and_shifts_time_zone() {
+    use fmo_api_types::{ActivityAggregateRequest, ActivityBucket, ActivityByBucket};
+
+    let _guard = DB_LOCK.lock().await;
+    let Some(pool) = test_pool() else {
+        eprintln!("skipping: FMO_TEST_DATABASE unset");
+        return;
+    };
+    reset_db(&pool).await;
+
+    let (config, fed_a) = dummy_config();
+    insert_federation(&pool, &config, fed_a).await;
+    // The aggregate never decodes the config, so a second federation only
+    // needs a distinct id.
+    let fed_b = FederationId::dummy();
+    insert_federation(&pool, &config, fed_b).await;
+    let a = fed_a.consensus_encode_to_vec();
+    let b = fed_b.consensus_encode_to_vec();
+
+    let conn = pool.get().await.unwrap();
+    // Session 0: Monday 2024-01-15 23:30 UTC, i.e. already Tuesday 00:30 in
+    // Berlin. Session 1 (federation A only): Wednesday 2024-01-17 10:00 UTC.
+    for (fed, session, time) in [
+        (&a, 0i32, "2024-01-15 23:30:00"),
+        (&a, 1, "2024-01-17 10:00:00"),
+        (&b, 0, "2024-01-15 23:30:00"),
+    ] {
+        conn.execute(
+            "INSERT INTO sessions (federation_id, session_index, data) VALUES ($1, $2, ''::bytea)",
+            &[fed, &session],
+        )
+        .await
+        .unwrap();
+        conn.execute(
+            &format!(
+                "INSERT INTO session_time_votes
+                     (federation_id, session_index, source_kind, peer_id, timestamp)
+                 VALUES ($1, $2, 'wallet', 0, '{time}')"
+            ),
+            &[fed, &session],
+        )
+        .await
+        .unwrap();
+    }
+    fmo_core::db::session_times::recompute_full(&conn)
+        .await
+        .unwrap();
+
+    // (federation, txid, session, input kind, input msat, output kind)
+    //   a1: mint -> ln          => ln
+    //   a2: lnv2 -> mint        => lnv2
+    //   a3: mint -> ln, 102.5 sat in => probe, excluded
+    //   b1: wallet -> mint      => peg_in
+    for (fed, txid, session, in_kind, in_msat, out_kind) in [
+        (&a, &b"a1"[..], 0i32, "mint", 1000i64, "ln"),
+        (&a, &b"a2"[..], 1, "lnv2", 2000, "mint"),
+        (&a, &b"a3"[..], 1, "mint", 102_500, "ln"),
+        (&b, &b"b1"[..], 0, "wallet", 5000, "mint"),
+    ] {
+        let txid = txid.to_vec();
+        conn.execute(
+            "INSERT INTO transactions (federation_id, txid, session_index, item_index, data)
+             VALUES ($1, $2, $3, 0, ''::bytea)",
+            &[fed, &txid, &session],
+        )
+        .await
+        .unwrap();
+        conn.execute(
+            "INSERT INTO transaction_inputs (federation_id, txid, in_index, kind, amount_msat)
+             VALUES ($1, $2, 0, $3, $4)",
+            &[fed, &txid, &in_kind, &in_msat],
+        )
+        .await
+        .unwrap();
+        conn.execute(
+            "INSERT INTO transaction_outputs (federation_id, txid, out_index, kind, amount_msat)
+             VALUES ($1, $2, 0, $3, 1)",
+            &[fed, &txid, &out_kind],
+        )
+        .await
+        .unwrap();
+    }
+
+    // User grain: one real payment and one probe in federation A.
+    conn.execute(
+        "INSERT INTO user_transactions
+             (federation_id, user_tx_key, kind, direction, amount_msat, num_fedimint_txs,
+              first_session_index, first_timestamp)
+         VALUES ($1, 'k1', 'ln_send', 'out', 900, 1, 0, '2024-01-15 23:30:00+00'),
+                ($1, 'k2', 'ln_send', 'out', 102500, 1, 1, '2024-01-17 10:00:00+00')",
+        &[&a],
+    )
+    .await
+    .unwrap();
+
+    conn.batch_execute(
+        "REFRESH MATERIALIZED VIEW federation_tx_kind_hourly;
+         REFRESH MATERIALIZED VIEW user_tx_hourly",
+    )
+    .await
+    .unwrap();
+    drop(conn);
+
+    let observer = FederationObserver::new_without_tasks(
+        &std::env::var("FMO_TEST_DATABASE").unwrap(),
+        "admin",
+        "http://unused.invalid",
+        ModuleRegistry::new(vec![]),
+    )
+    .await
+    .unwrap();
+
+    let request = |bucket| ActivityAggregateRequest {
+        bucket,
+        federations: None,
+        timezone: None,
+        from: None,
+        to: None,
+    };
+    // Flattens to sorted (bucket, kind, count, msat) tuples.
+    let flat = |by_bucket: &ActivityByBucket| -> Vec<(String, String, u64, u64)> {
+        by_bucket
+            .iter()
+            .flat_map(|(bucket, kinds)| {
+                kinds.iter().map(move |(kind, cell)| {
+                    (
+                        bucket.clone(),
+                        kind.clone(),
+                        cell.num_transactions,
+                        cell.amount_transferred.msats,
+                    )
+                })
+            })
+            .collect()
+    };
+    let row =
+        |bucket: &str, kind: &str, count, msat| (bucket.to_owned(), kind.to_owned(), count, msat);
+
+    // Whole fleet by UTC day; the probe (tx a3 / user tx k2) is absent.
+    let all = observer
+        .aggregate_activity(&request(ActivityBucket::Day))
+        .await
+        .unwrap();
+    assert_eq!(
+        flat(&all.fedimint),
+        vec![
+            row("2024-01-15", "ln", 1, 1000),
+            row("2024-01-15", "peg_in", 1, 5000),
+            row("2024-01-17", "lnv2", 1, 2000),
+        ]
+    );
+    assert_eq!(flat(&all.user), vec![row("2024-01-15", "ln_send", 1, 900)]);
+
+    // Federation filter.
+    let only_b = observer
+        .aggregate_activity(&ActivityAggregateRequest {
+            federations: Some(vec![fed_b]),
+            ..request(ActivityBucket::Day)
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        flat(&only_b.fedimint),
+        vec![row("2024-01-15", "peg_in", 1, 5000)]
+    );
+    assert!(only_b.user.is_empty());
+
+    let none = observer
+        .aggregate_activity(&ActivityAggregateRequest {
+            federations: Some(vec![]),
+            ..request(ActivityBucket::Day)
+        })
+        .await
+        .unwrap();
+    assert!(none.fedimint.is_empty() && none.user.is_empty());
+
+    // Week and month keys are the bucket's first day.
+    let week = observer
+        .aggregate_activity(&request(ActivityBucket::Week))
+        .await
+        .unwrap();
+    assert!(week.fedimint.keys().eq(["2024-01-15"]));
+    let month = observer
+        .aggregate_activity(&request(ActivityBucket::Month))
+        .await
+        .unwrap();
+    assert!(month.fedimint.keys().eq(["2024-01-01"]));
+
+    // Profiles in UTC: 23:00 Monday and 10:00 Wednesday.
+    let hours = observer
+        .aggregate_activity(&request(ActivityBucket::HourOfDay))
+        .await
+        .unwrap();
+    assert!(hours.fedimint.keys().eq(["10", "23"]));
+    let weekdays = observer
+        .aggregate_activity(&request(ActivityBucket::DayOfWeek))
+        .await
+        .unwrap();
+    assert!(weekdays.fedimint.keys().eq(["1", "3"]));
+
+    // In Berlin (UTC+1 in January) Monday 23:30 is Tuesday 00:30.
+    let berlin = |bucket| ActivityAggregateRequest {
+        timezone: Some("Europe/Berlin".to_owned()),
+        ..request(bucket)
+    };
+    let days = observer
+        .aggregate_activity(&berlin(ActivityBucket::Day))
+        .await
+        .unwrap();
+    assert!(days.fedimint.keys().eq(["2024-01-16", "2024-01-17"]));
+    assert!(days.user.keys().eq(["2024-01-16"]));
+    let hours = observer
+        .aggregate_activity(&berlin(ActivityBucket::HourOfDay))
+        .await
+        .unwrap();
+    assert!(hours.fedimint.keys().eq(["0", "11"]));
+    let weekdays = observer
+        .aggregate_activity(&berlin(ActivityBucket::DayOfWeek))
+        .await
+        .unwrap();
+    assert!(weekdays.fedimint.keys().eq(["2", "3"]));
+
+    // Inclusive period bounds, in local days.
+    let day = |d| chrono::NaiveDate::from_ymd_opt(2024, 1, d);
+    let from = observer
+        .aggregate_activity(&ActivityAggregateRequest {
+            from: day(16),
+            ..request(ActivityBucket::Day)
+        })
+        .await
+        .unwrap();
+    assert!(from.fedimint.keys().eq(["2024-01-17"]));
+    let to = observer
+        .aggregate_activity(&ActivityAggregateRequest {
+            to: day(15),
+            ..request(ActivityBucket::Day)
+        })
+        .await
+        .unwrap();
+    assert!(to.fedimint.keys().eq(["2024-01-15"]));
+
+    // Anything but a plain IANA name is rejected before it reaches Postgres.
+    assert!(observer
+        .aggregate_activity(&ActivityAggregateRequest {
+            timezone: Some("UTC'; DROP TABLE sessions; --".to_owned()),
+            ..request(ActivityBucket::Day)
+        })
+        .await
+        .is_err());
 }

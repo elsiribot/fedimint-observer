@@ -36,6 +36,10 @@ pub fn get_federations_routes() -> Router<AppState> {
         .route("/totals", get(get_federation_totals))
         .route("/activity", get(get_global_activity))
         .route("/activity/stacked", get(get_global_stacked_activity))
+        .route(
+            "/activity/aggregate",
+            post(super::activity::aggregate_activity),
+        )
         // TODO: move to nostr module
         .route("/nostr/rating", put(publish_rating_event))
         .route("/:federation_id", get(get_federation_overview))
@@ -485,6 +489,7 @@ impl FederationObserver {
             total_volume,
             total_tx_count,
             uptime_pct,
+            guardians: federation.config.global.api_endpoints.len() as u32,
         })
     }
 

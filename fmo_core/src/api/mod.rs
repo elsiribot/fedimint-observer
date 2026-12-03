@@ -1,3 +1,4 @@
+mod activity;
 mod admin_sql;
 pub mod config;
 pub mod consensus;
@@ -188,7 +189,11 @@ impl FederationObserver {
         // gold rollup here.
         let mut matviews = vec![
             "user_tx_daily".to_owned(),
+            "user_tx_hourly".to_owned(),
             "federation_tx_daily".to_owned(),
+            // `federation_tx_kind_daily` is an aggregate over the hourly
+            // view (schema/core/v16.sql), so the hourly one goes first.
+            "federation_tx_kind_hourly".to_owned(),
             "federation_tx_kind_daily".to_owned(),
         ];
         for (_, module) in self.registry().iter() {

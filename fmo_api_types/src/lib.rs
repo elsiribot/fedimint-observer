@@ -32,6 +32,59 @@ pub struct FederationSummary {
     /// samples yet (see [`FederationUptime`] for the full breakdown served by
     /// the detail endpoint).
     pub uptime_pct: Option<f64>,
+    /// Number of guardians in the federation's consensus config. Lets clients
+    /// filter the fleet by federation size.
+    pub guardians: u32,
+}
+
+/// How [`ActivityAggregateRequest`] groups activity. `Day`, `Week` and `Month`
+/// are calendar time series; `HourOfDay` and `DayOfWeek` are profiles that
+/// fold the whole selected period onto 24 hours / 7 weekdays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActivityBucket {
+    Day,
+    Week,
+    Month,
+    HourOfDay,
+    DayOfWeek,
+}
+
+/// Body of `POST /federations/activity/aggregate`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActivityAggregateRequest {
+    pub bucket: ActivityBucket,
+    /// Federations to sum over; `None` means every observed federation. A
+    /// POST body rather than a query string because the list can hold the
+    /// whole fleet (64 hex chars each).
+    #[serde(default)]
+    pub federations: Option<Vec<FederationId>>,
+    /// IANA time zone the buckets are computed in (e.g. `Europe/Berlin`);
+    /// defaults to UTC.
+    #[serde(default)]
+    pub timezone: Option<String>,
+    /// Inclusive first / last local day of the period; unbounded when absent.
+    #[serde(default)]
+    pub from: Option<chrono::NaiveDate>,
+    #[serde(default)]
+    pub to: Option<chrono::NaiveDate>,
+}
+
+/// `bucket -> kind -> activity`. Bucket keys are the bucket's first local day
+/// as `YYYY-MM-DD` for `Day`/`Week`/`Month` (weeks start on Monday), `0`-`23`
+/// for `HourOfDay` and `1` (Monday) - `7` (Sunday) for `DayOfWeek`. Buckets
+/// and kinds without activity are absent.
+pub type ActivityByBucket =
+    std::collections::BTreeMap<String, std::collections::BTreeMap<String, FederationActivity>>;
+
+/// Response of `POST /federations/activity/aggregate`: the same buckets at
+/// both grains, so a client can switch grain and metric without refetching.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActivityAggregate {
+    /// Deduplicated user transactions (gold layer), from `user_tx_hourly`.
+    pub user: ActivityByBucket,
+    /// Raw fedimint transactions, from `federation_tx_kind_hourly`.
+    pub fedimint: ActivityByBucket,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
