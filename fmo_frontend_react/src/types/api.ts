@@ -22,6 +22,8 @@ export interface FederationSummary {
   uptime_pct: number | null;
   // Number of guardians in the federation's consensus config.
   guardians: number;
+  // Labels grouping federations of a common origin, e.g. "manifold".
+  tags: string[];
 }
 
 export interface FederationRating {

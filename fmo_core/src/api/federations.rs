@@ -356,6 +356,30 @@ async fn backfill_federation(
     Ok(())
 }
 
+/// Tags for [`FederationSummary::tags`].
+///
+/// `manifold`: set up by Manifold, which names every guardian `fm-` followed
+/// by eight hex digits. The config carries no explicit marker, so the naming
+/// scheme is the only signal; requiring it of every guardian keeps a single
+/// coincidentally named guardian from tagging a federation.
+fn federation_tags(config: &fedimint_core::config::ClientConfig) -> Vec<String> {
+    let is_manifold_name = |name: &str| {
+        name.strip_prefix("fm-").is_some_and(|id| {
+            id.len() == 8 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        })
+    };
+    let mut tags = Vec::new();
+    if config
+        .global
+        .api_endpoints
+        .values()
+        .all(|peer| is_manifold_name(&peer.name))
+    {
+        tags.push("manifold".to_owned());
+    }
+    tags
+}
+
 impl FederationObserver {
     /// Returns the cached fleet-wide federation summaries (the home-page list),
     /// refreshed on the matview refresh cycle (see `refresh_views_inner`).
@@ -490,6 +514,7 @@ impl FederationObserver {
             total_tx_count,
             uptime_pct,
             guardians: federation.config.global.api_endpoints.len() as u32,
+            tags: federation_tags(&federation.config),
         })
     }
 
@@ -969,7 +994,49 @@ fn last_n_day_iter(now: NaiveDate, days: u32) -> impl Iterator<Item = NaiveDate>
 
 #[cfg(test)]
 mod tests {
-    use super::{last_n_day_iter, parse_timeline_window};
+    use std::collections::BTreeMap;
+
+    use fedimint_core::config::{ClientConfig, GlobalClientConfig, PeerUrl};
+    use fedimint_core::module::CoreConsensusVersion;
+    use fedimint_core::PeerId;
+
+    use super::{federation_tags, last_n_day_iter, parse_timeline_window};
+
+    fn config(guardians: &[&str]) -> ClientConfig {
+        ClientConfig {
+            global: GlobalClientConfig {
+                api_endpoints: guardians
+                    .iter()
+                    .enumerate()
+                    .map(|(i, name)| {
+                        (
+                            PeerId::from(i as u16),
+                            PeerUrl {
+                                url: "wss://example.com/".parse().expect("valid url"),
+                                name: (*name).to_owned(),
+                            },
+                        )
+                    })
+                    .collect(),
+                broadcast_public_keys: None,
+                consensus_version: CoreConsensusVersion::new(2, 0),
+                meta: BTreeMap::new(),
+            },
+            modules: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn manifold_tag_needs_every_guardian_to_match_the_naming_scheme() {
+        assert_eq!(
+            federation_tags(&config(&["fm-0eda9f06", "fm-1737fa55"])),
+            vec!["manifold"]
+        );
+        assert!(federation_tags(&config(&["fm-0eda9f06", "kaladin"])).is_empty());
+        assert!(federation_tags(&config(&["fm-0EDA9F06"])).is_empty());
+        assert!(federation_tags(&config(&["fm-0eda9f0"])).is_empty());
+        assert!(federation_tags(&config(&["fm-0eda9f06x"])).is_empty());
+    }
 
     #[test]
     fn test_parse_timeline_window() {

@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useMemo, useState, type ReactNode } from 'react';
+import { lazy, Suspense, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { api } from '../services/api';
 import type { FederationSummary } from '../types/api';
 import {
@@ -41,7 +41,13 @@ const PERIODS: { value: string; label: string; days: number | null }[] = [
   { value: '30', label: 'Last 30 days', days: 30 },
 ];
 
-const LOCAL_ZONE = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+// Every IANA zone the browser knows, UTC first (the list itself leaves it out).
+const TIME_ZONES: string[] = [
+  'UTC',
+  ...(typeof Intl.supportedValuesOf === 'function' ? Intl.supportedValuesOf('timeZone') : []).filter(
+    (zone) => zone !== 'UTC'
+  ),
+];
 
 // Aggregated activity across a freely chosen set of federations: a stacked
 // bar chart split by module, switchable between federation and user
@@ -52,7 +58,7 @@ export function Activity() {
   const [metric, setMetric] = useState<ActivityMetric>('count');
   const [bucket, setBucket] = useState<ActivityBucket>('week');
   const [period, setPeriod] = useState('all');
-  const [zone, setZone] = useState<'utc' | 'local'>('utc');
+  const [timezone, setTimezone] = useState('UTC');
 
   const [minGuardians, setMinGuardians] = useState<number | null>(null);
   const [maxGuardians, setMaxGuardians] = useState<number | null>(null);
@@ -103,8 +109,6 @@ export function Activity() {
       : selected.length === federations.length
         ? null
         : selected.map((f) => f.id).join(',');
-
-  const timezone = zone === 'local' ? LOCAL_ZONE : 'UTC';
 
   useEffect(() => {
     if (selectionKey === undefined) return;
@@ -169,6 +173,19 @@ export function Activity() {
     setPicked(next);
   };
 
+  // One preset per tag that occurs in the fleet (e.g. "manifold").
+  const tags = useMemo(
+    () => [...new Set((federations ?? []).flatMap((f) => f.tags))].sort(),
+    [federations]
+  );
+  // A preset replaces the whole selection, guardian bounds included, so what
+  // it selects does not depend on the filter state it was clicked in.
+  const applyPreset = (ids: ReadonlySet<string> | null) => {
+    setMinGuardians(null);
+    setMaxGuardians(null);
+    setPicked(ids);
+  };
+
   const guardianCounts = useMemo(
     () => [...new Set((federations ?? []).map((f) => f.guardians))].sort((a, b) => a - b),
     [federations]
@@ -204,15 +221,7 @@ export function Activity() {
               ))}
             </select>
           </label>
-          <Segmented
-            label="Time zone"
-            options={[
-              { value: 'utc' as const, label: 'UTC' },
-              { value: 'local' as const, label: LOCAL_ZONE },
-            ]}
-            value={zone}
-            onChange={setZone}
-          />
+          <TimeZoneSelect value={timezone} onChange={setTimezone} />
         </div>
 
         <div className="mb-2 flex items-baseline justify-between gap-4">
@@ -293,13 +302,30 @@ export function Activity() {
               className={`${INPUT} w-40`}
             />
           </label>
-          <div className="flex gap-2">
-            <button type="button" className={BUTTON} onClick={() => setPicked(null)}>
-              Select all
-            </button>
-            <button type="button" className={BUTTON} onClick={() => setPicked(new Set())}>
-              Clear
-            </button>
+          <div className="flex flex-col gap-1">
+            <span className={LABEL}>Select</span>
+            <div className="flex gap-2">
+              <button type="button" className={BUTTON} onClick={() => applyPreset(null)}>
+                All
+              </button>
+              {tags.map((tag) => (
+                <button
+                  key={tag}
+                  type="button"
+                  className={`${BUTTON} capitalize`}
+                  onClick={() =>
+                    applyPreset(
+                      new Set((federations ?? []).filter((f) => f.tags.includes(tag)).map((f) => f.id))
+                    )
+                  }
+                >
+                  {tag}
+                </button>
+              ))}
+              <button type="button" className={BUTTON} onClick={() => applyPreset(new Set())}>
+                None
+              </button>
+            </div>
           </div>
         </div>
 
@@ -316,7 +342,7 @@ export function Activity() {
                     type="checkbox"
                     checked={selectedIds.has(f.id)}
                     onChange={() => toggle(f.id)}
-                    className="h-4 w-4 shrink-0 accent-blue-600"
+                    className="h-4 w-4 shrink-0 cursor-pointer rounded border-gray-400 bg-white text-blue-600 focus:ring-blue-500 dark:border-gray-500 dark:bg-gray-700 dark:checked:border-blue-600 dark:checked:bg-blue-600"
                   />
                   <span className="truncate text-gray-900 dark:text-white">
                     {f.name || `${f.id.slice(0, 12)}…`}
@@ -423,5 +449,87 @@ function GuardianBound({
         ))}
       </select>
     </label>
+  );
+}
+
+// Searchable single-select over every IANA time zone. A plain <select> of
+// ~400 zones is unusable and a <datalist> hides the options until the field is
+// cleared, hence the small popover: a filter field over a scrolling list.
+function TimeZoneSelect({ value, onChange }: { value: string; onChange: (zone: string) => void }) {
+  const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState('');
+  const root = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const close = (event: MouseEvent) => {
+      if (!root.current?.contains(event.target as Node)) setOpen(false);
+    };
+    document.addEventListener('mousedown', close);
+    return () => document.removeEventListener('mousedown', close);
+  }, [open]);
+
+  // "new york" should find "America/New_York".
+  const needle = query.trim().toLowerCase().replace(/\s+/g, '_');
+  const matches = TIME_ZONES.filter((zone) => zone.toLowerCase().includes(needle));
+  const pick = (zone: string) => {
+    onChange(zone);
+    setOpen(false);
+    setQuery('');
+  };
+
+  return (
+    <div ref={root} className="relative flex flex-col gap-1">
+      <span className={LABEL}>Time zone</span>
+      <button
+        type="button"
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        onClick={() => setOpen(!open)}
+        className={`${INPUT} flex min-w-[11rem] cursor-pointer items-center justify-between gap-2`}
+      >
+        <span>{value.replace(/_/g, ' ')}</span>
+        <span aria-hidden="true" className="text-gray-500 dark:text-gray-400">
+          ▾
+        </span>
+      </button>
+      {open && (
+        <div className="absolute left-0 top-full z-20 mt-1 w-64 rounded-lg border border-gray-300 bg-white p-2 shadow-lg dark:border-gray-600 dark:bg-gray-800">
+          <input
+            type="search"
+            autoFocus
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && matches.length > 0) pick(matches[0]);
+              if (e.key === 'Escape') setOpen(false);
+            }}
+            placeholder="Search time zones"
+            aria-label="Search time zones"
+            className={`${INPUT} mb-2 w-full`}
+          />
+          <ul role="listbox" aria-label="Time zone" className="max-h-60 overflow-y-auto">
+            {matches.length === 0 && (
+              <li className="px-2 py-1 text-sm text-gray-500 dark:text-gray-400">No match</li>
+            )}
+            {matches.map((zone) => (
+              <li key={zone} role="option" aria-selected={zone === value}>
+                <button
+                  type="button"
+                  onClick={() => pick(zone)}
+                  className={`w-full rounded px-2 py-1 text-left text-sm ${
+                    zone === value
+                      ? 'bg-blue-600 text-white'
+                      : 'text-gray-900 hover:bg-gray-100 dark:text-white dark:hover:bg-gray-700'
+                  }`}
+                >
+                  {zone.replace(/_/g, ' ')}
+                </button>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+    </div>
   );
 }

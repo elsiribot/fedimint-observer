@@ -35,6 +35,10 @@ pub struct FederationSummary {
     /// Number of guardians in the federation's consensus config. Lets clients
     /// filter the fleet by federation size.
     pub guardians: u32,
+    /// Labels derived from the federation's config that group federations of
+    /// a common origin, e.g. `manifold`. Clients offer one selection preset
+    /// per tag present in the fleet.
+    pub tags: Vec<String>,
 }
 
 /// How [`ActivityAggregateRequest`] groups activity. `Day`, `Week` and `Month`

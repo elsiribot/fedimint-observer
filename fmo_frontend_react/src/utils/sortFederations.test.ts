@@ -24,6 +24,7 @@ function fed(
     total_tx_count: overrides.total_tx_count ?? 0,
     uptime_pct: overrides.uptime_pct ?? null,
     guardians: 4,
+    tags: [],
   };
 }
 
