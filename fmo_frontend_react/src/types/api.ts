@@ -20,6 +20,8 @@ export interface FederationSummary {
   // Threshold-aware operable uptime over the last 30 days (0-100), or null when
   // there are no health samples yet. Mirrors the badge on the detail page.
   uptime_pct: number | null;
+  // Number of guardians in the federation's consensus config.
+  guardians: number;
 }
 
 export interface FederationRating {

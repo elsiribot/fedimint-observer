@@ -22,6 +22,7 @@ import type {
   UserTransaction,
 } from '../types/api';
 import type { ActivityByDay } from '../utils/activityLayers';
+import type { ActivityAggregate, ActivityAggregateRequest } from '../utils/activityStats';
 import { auth } from './auth';
 
 const BASE_URL = import.meta.env.VITE_FMO_API_BASE_URL || 'https://observer.fedimint.org/api';
@@ -114,6 +115,17 @@ export const api = {
   // stacked-by-type chart.
   getGlobalStackedActivity: () =>
     request<ActivityByDay>('/federations/activity/stacked'),
+
+  // Activity summed over a chosen set of federations and re-bucketed by day,
+  // week, month, hour of day or day of week, at both grains. A POST because
+  // the federation list can be long; it does not modify anything. Powers the
+  // Activity page.
+  getActivityAggregate: (body: ActivityAggregateRequest) =>
+    request<ActivityAggregate>('/federations/activity/aggregate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }),
 
   getFederationSummary: (id: string) => request<FederationSummary>(`/federations/${id}/summary`),
 

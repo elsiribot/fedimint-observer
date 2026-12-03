@@ -3,6 +3,7 @@ import { NavBar } from './components/NavBar';
 import { Home } from './pages/Home';
 import { Nostr } from './pages/Nostr';
 import { GlobalStats } from './pages/GlobalStats';
+import { Activity } from './pages/Activity';
 import { FederationDetail } from './pages/FederationDetail';
 import { SessionDetail } from './pages/SessionDetail';
 import { TransactionDetail } from './pages/TransactionDetail';
@@ -20,6 +21,7 @@ function App() {
         <Routes>
           <Route path="/" element={<Home />} />
           <Route path="/stats" element={<GlobalStats />} />
+          <Route path="/activity" element={<Activity />} />
           <Route path="/nostr" element={<Nostr />} />
           <Route path="/federations/:id" element={<FederationDetail />} />
           <Route path="/federations/:id/session/:session_index" element={<SessionDetail />} />

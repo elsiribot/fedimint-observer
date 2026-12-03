@@ -23,6 +23,7 @@ function fed(
     total_volume: overrides.total_volume ?? 0,
     total_tx_count: overrides.total_tx_count ?? 0,
     uptime_pct: overrides.uptime_pct ?? null,
+    guardians: 4,
   };
 }
 
